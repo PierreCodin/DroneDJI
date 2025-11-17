@@ -1,0 +1,133 @@
+import os
+import time
+import random
+import requests
+from datetime import datetime
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
+
+# -----------------------------
+# Configuration
+# -----------------------------
+url = "https://www.amazon.de/-/en/gp/product/B09WDBDGBZ/"
+SPECIAL_PRICE = float(os.getenv("SPECIAL_PRICE", "149.0"))
+log_file = "price_log.txt"
+MAX_ATTEMPTS = 50  # Limite d'essais pour éviter boucle infinie
+
+# Webhook Discord codé en dur
+discord_webhook = "https://discord.com/api/webhooks/1439972837262884906/AxhZRdyGngIjB_Vtgo_LDRs9JQ4MFglHIZVOBwXZzms3Tgg3pOWJpO8u80mNC7UQxhWN"
+
+# -----------------------------
+# Selenium Chrome options
+# -----------------------------
+options = webdriver.ChromeOptions()
+options.add_argument("--headless=new")
+options.add_argument("--no-sandbox")
+options.add_argument("--disable-dev-shm-usage")
+options.add_argument("--disable-blink-features=AutomationControlled")
+options.add_argument("--window-size=1920,1080")
+options.add_argument(
+    "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/117.0.0.0 Safari/537.36"
+)
+
+chromedriver_path = "/usr/bin/chromedriver"  # Railway buildpack path
+service = Service(chromedriver_path)
+driver = webdriver.Chrome(service=service, options=options)
+
+# -----------------------------
+# Fonctions utilitaires
+# -----------------------------
+def log_price(price_text, alert=False):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(log_file, "a") as f:
+        f.write(f"{ts} | Prix: {price_text} | Alert: {alert}\n")
+
+def send_discord_notification(price_text):
+    if not discord_webhook:
+        print("[Warning] Discord webhook non configuré.")
+        return
+    data = {
+        "content": f"📢 Le prix du produit est maintenant {price_text} € !\n{url}"
+    }
+    try:
+        r = requests.post(discord_webhook, json=data)
+        if r.status_code == 204:
+            print("[Info] Notification Discord envoyée ✅")
+        else:
+            print(f"[Erreur] Discord webhook status: {r.status_code}")
+    except Exception as e:
+        print(f"[Erreur] Impossible d'envoyer la notification Discord: {e}")
+
+def get_price():
+    """
+    Tente de récupérer le prix du produit avec plusieurs sélecteurs,
+    pour éviter les problèmes si Amazon change le DOM.
+    """
+    selectors = [
+        # Séparé en partie entière et décimale
+        ("span.a-price-whole", "span.a-price-fraction"),
+        # Prix classique
+        ("#priceblock_ourprice", None),
+        # Fallback Amazon
+        ("#corePriceDisplay_desktop_feature_div .a-offscreen", None),
+    ]
+
+    for whole_sel, frac_sel in selectors:
+        try:
+            if frac_sel:  # Cas où le prix est séparé en deux spans
+                price_whole = driver.find_element(By.CSS_SELECTOR, whole_sel).text
+                price_fraction = driver.find_element(By.CSS_SELECTOR, frac_sel).text
+                price_text = f"{price_whole},{price_fraction}".replace(".", "").replace(",", ".")
+            else:  # Cas où le prix est dans un seul élément
+                price_text_raw = driver.find_element(By.CSS_SELECTOR, whole_sel).text
+                price_text = price_text_raw.replace("€", "").replace(".", "").replace(",", ".").strip()
+            return float(price_text), price_text
+        except NoSuchElementException:
+            continue
+        except Exception as e:
+            print(f"[Erreur] Impossible de parser le prix avec {whole_sel}: {e}")
+            continue
+
+    return None, None
+
+def human_pause(min_sec=5, max_sec=10):
+    time.sleep(random.uniform(min_sec, max_sec))
+
+# -----------------------------
+# Boucle principale
+# -----------------------------
+try:
+    attempt = 0
+    while attempt < MAX_ATTEMPTS:
+        attempt += 1
+        try:
+            driver.get(url)
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, "productTitle"))
+            )
+            price_float, price_text = get_price()
+            if price_float:
+                print(f"[Info] Prix actuel: {price_text} €")
+                log_price(price_text)
+                if price_float <= SPECIAL_PRICE:
+                    print(f"[ALERTE] Prix atteint {price_float} € !")
+                    log_price(price_text, alert=True)
+                    send_discord_notification(price_text)
+                    break
+            else:
+                print(f"[Info] Prix non trouvé, retry {attempt}/{MAX_ATTEMPTS}...")
+            human_pause(10, 20)
+        except (TimeoutException, WebDriverException) as e:
+            print(f"[Erreur] Selenium exception: {e}")
+            human_pause(10, 20)
+except KeyboardInterrupt:
+    print("[Info] Script interrompu manuellement.")
+finally:
+    driver.quit()
+    print("[Info] Driver fermé, script terminé.")
